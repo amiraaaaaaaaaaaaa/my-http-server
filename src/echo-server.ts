@@ -1,120 +1,68 @@
 import * as net from "net";
 
-// Node sockets are callback/event based. This little wrapper lets us use
-// async/await instead. `reader` holds the resolve/reject of whatever
-// soRead() call is currently waiting for data (there's at most one).
+// A socket wrapped so we can use await instead of callbacks
 type TCPConn = {
   socket: net.Socket;
-  err: null | Error; // first error we saw, if any
-  ended: boolean; // true once the client has sent EOF
-  reader: null | {
-    resolve: (value: Buffer) => void;
-    reject: (reason: Error) => void;
-  };
+  err: null | Error;
+  ended: boolean;
+  reader: null | { resolve: (value: Buffer) => void; reject: (reason: Error) => void };
 };
 
-// Wrap a socket and hook up the event handlers once.
+// Wraps a socket and sets up its data, end and error events
 function soInit(socket: net.Socket): TCPConn {
-  const conn: TCPConn = {
-    socket: socket,
-    err: null,
-    ended: false,
-    reader: null,
-  };
-
+  const conn: TCPConn = { socket: socket, err: null, ended: false, reader: null };
   socket.on("data", (data: Buffer) => {
-    // We only resume the socket inside soRead(), so someone must be waiting.
-    console.assert(conn.reader);
-    // Pause right away so no more data arrives until the next soRead().
-    // This is our backpressure: we only read as fast as we can handle it.
+    console.assert(!!conn.reader);
     conn.socket.pause();
     conn.reader!.resolve(data);
     conn.reader = null;
   });
-
   socket.on("end", () => {
-    // The client is done sending. Remember it, and if a read is waiting,
-    // hand it an empty buffer, which is how we signal EOF.
     conn.ended = true;
     if (conn.reader) {
-      conn.reader.resolve(Buffer.alloc(0));
+      conn.reader.resolve(Buffer.from(""));
       conn.reader = null;
     }
   });
-
   socket.on("error", (err: Error) => {
-    // Keep the error so later reads/writes fail fast, and wake up any
-    // pending read so it doesn't hang forever.
     conn.err = err;
     if (conn.reader) {
       conn.reader.reject(err);
       conn.reader = null;
     }
   });
-
   return conn;
 }
 
-// Wait for the next chunk of data. An empty buffer means EOF.
+// Waits for the next piece of data (an empty buffer means the client is done)
 function soRead(conn: TCPConn): Promise<Buffer> {
-  // Two reads at once would overwrite each other's `reader`.
   console.assert(!conn.reader);
-
   return new Promise((resolve, reject) => {
-    // If something already happened, answer immediately.
-    if (conn.err) {
-      reject(conn.err);
-      return;
-    }
-    if (conn.ended) {
-      resolve(Buffer.alloc(0));
-      return;
-    }
-
-    // Otherwise park the promise and let data flow again.
+    if (conn.err) return reject(conn.err);
+    if (conn.ended) return resolve(Buffer.from(""));
     conn.reader = { resolve: resolve, reject: reject };
     conn.socket.resume();
   });
 }
 
-// Send data and wait until the socket has accepted it.
+// Sends data and waits until it's sent
 function soWrite(conn: TCPConn, data: Buffer): Promise<void> {
   console.assert(data.length > 0);
-
   return new Promise((resolve, reject) => {
-    if (conn.err) {
-      reject(conn.err);
-      return;
-    }
-
-    conn.socket.write(data, (err?: Error | null) => {
-      if (err) {
-        reject(err);
-      } else {
-        resolve();
-      }
-    });
+    if (conn.err) return reject(conn.err);
+    conn.socket.write(data, (err?: Error | null) => (err ? reject(err) : resolve()));
   });
 }
 
-// A Node Buffer has a fixed size, so we keep a bigger one and track how much
-// of it is actually used. `data.length` is the capacity, `length` is the
-// number of bytes we really have.
-type DynBuf = {
-  data: Buffer;
-  length: number;
-};
+// A buffer that can grow (data = storage, length = bytes actually used)
+type DynBuf = { data: Buffer; length: number };
 
-// Append data to the end of the buffer, growing it if needed.
+// Adds data to the end of the buffer, making it bigger if needed
 function bufPush(buf: DynBuf, data: Buffer): void {
   const newLen = buf.length + data.length;
   if (buf.data.length < newLen) {
-    // Not enough room. Double the capacity until it fits, so that copying
-    // stays cheap on average (amortized O(1) per byte).
     let cap = Math.max(buf.data.length, 32);
-    while (cap < newLen) {
-      cap *= 2;
-    }
+    while (cap < newLen) cap *= 2;
     const grown = Buffer.alloc(cap);
     buf.data.copy(grown, 0, 0, buf.length);
     buf.data = grown;
@@ -123,92 +71,251 @@ function bufPush(buf: DynBuf, data: Buffer): void {
   buf.length = newLen;
 }
 
-// Drop `len` bytes from the front by sliding the rest down.
-// (Not the most efficient approach, see section 5.5, but simple.)
+// Removes len bytes from the front of the buffer
 function bufPop(buf: DynBuf, len: number): void {
   buf.data.copyWithin(0, len, buf.length);
   buf.length -= len;
 }
 
-// Messages are separated by '\n'. If the buffer holds a full message, remove
-// it and return it (including the '\n'). If not, return null so the caller
-// knows to read more data.
-function cutMessage(buf: DynBuf): null | Buffer {
-  const idx = buf.data.subarray(0, buf.length).indexOf("\n");
-  if (idx < 0) {
-    return null; // no complete message yet
+// A request header, a response, and a way to read a body piece by piece
+type HTTPReq = { method: string; uri: Buffer; version: string; headers: Buffer[] };
+type HTTPRes = { code: number; headers: Buffer[]; body: BodyReader };
+type BodyReader = { length: number; read: () => Promise<Buffer> };
+
+// An error that gets sent back to the client as an error page
+class HTTPError extends Error {
+  code: number;
+  constructor(code: number, message: string) {
+    super(message);
+    this.code = code;
   }
-  // subarray() is just a view into our buffer, so copy it with Buffer.from()
-  // before bufPop() overwrites those bytes.
-  const msg = Buffer.from(buf.data.subarray(0, idx + 1));
-  bufPop(buf, idx + 1);
+}
+
+const kMaxHeaderLen = 1024 * 8;
+
+// Takes one full request header out of the buffer, or returns null if it's not all here yet
+function cutMessage(buf: DynBuf): null | HTTPReq {
+  const idx = buf.data.subarray(0, buf.length).indexOf("\r\n\r\n");
+  if (idx < 0) {
+    if (buf.length >= kMaxHeaderLen) throw new HTTPError(413, "header is too large");
+    return null;
+  }
+  const msg = parseHTTPReq(buf.data.subarray(0, idx + 4));
+  bufPop(buf, idx + 4);
   return msg;
 }
 
-// Handle one client: pull messages out of the byte stream and reply to each.
-async function serveClient(socket: net.Socket): Promise<void> {
-  const conn: TCPConn = soInit(socket);
-  const buf: DynBuf = { data: Buffer.alloc(0), length: 0 };
+// Turns the raw header bytes into an HTTPReq
+function parseHTTPReq(data: Buffer): HTTPReq {
+  const lines: Buffer[] = splitLines(data);
+  const [method, uri, version] = parseRequestLine(lines[0]);
+  const headers: Buffer[] = [];
+  for (let i = 1; i < lines.length - 1; i++) {
+    const h = Buffer.from(lines[i]);
+    if (!validateHeader(h)) throw new HTTPError(400, "bad field");
+    headers.push(h);
+  }
+  console.assert(lines[lines.length - 1].length === 0);
+  return { method: method, uri: uri, version: version, headers: headers };
+}
 
-  while (true) {
-    // Try to take one complete message from what we've buffered so far.
-    // There may already be several in there if the client pipelined them.
-    const msg: null | Buffer = cutMessage(buf);
-    if (!msg) {
-      // Not enough data for a full message, so read some more.
-      const data: Buffer = await soRead(conn);
-      if (data.length === 0) {
-        // EOF: the client closed the connection.
-        console.log("end connection");
-        return;
-      }
-      bufPush(buf, data);
-      continue; // go back and try to cut a message again
-    }
+// Splits the header into lines at each \r\n
+function splitLines(data: Buffer): Buffer[] {
+  const lines: Buffer[] = [];
+  let start = 0;
+  while (start < data.length) {
+    const end = data.indexOf("\r\n", start);
+    lines.push(data.subarray(start, end));
+    start = end + 2;
+  }
+  return lines;
+}
 
-    // We have a full message, so handle it.
-    if (msg.equals(Buffer.from("quit\n"))) {
-      await soWrite(conn, Buffer.from("Bye.\n"));
-      socket.destroy();
-      return;
-    } else {
-      const reply = Buffer.concat([Buffer.from("Echo: "), msg]);
-      await soWrite(conn, reply);
+// Reads the first line, like "GET /echo HTTP/1.1", into method, uri and version
+function parseRequestLine(line: Buffer): [string, Buffer, string] {
+  const parts = line.toString("latin1").split(" ");
+  if (parts.length !== 3) throw new HTTPError(400, "bad request line");
+  const [method, uri, version] = parts;
+  if (!/^[A-Z]+$/.test(method) || uri.length === 0) {
+    throw new HTTPError(400, "bad request line");
+  }
+  if (version !== "HTTP/1.0" && version !== "HTTP/1.1") {
+    throw new HTTPError(505, "HTTP version not supported");
+  }
+  return [method, Buffer.from(uri, "latin1"), version.slice(5)];
+}
+
+// Checks that a header line looks like "Name: value"
+function validateHeader(h: Buffer): boolean {
+  const colon = h.indexOf(":");
+  if (colon < 1) return false;
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(h.subarray(0, colon).toString("latin1"))) {
+    return false;
+  }
+  return h.every((c) => c === 0x09 || (c >= 0x20 && c !== 0x7f));
+}
+
+// Finds a header's value by name (upper or lower case doesn't matter)
+function fieldGet(headers: Buffer[], key: string): null | Buffer {
+  for (const h of headers) {
+    const colon = h.indexOf(":");
+    if (h.subarray(0, colon).toString("latin1").toLowerCase() === key.toLowerCase()) {
+      return Buffer.from(h.subarray(colon + 1).toString("latin1").trim(), "latin1");
     }
+  }
+  return null;
+}
+
+// Turns a string of digits into a number, or NaN if it isn't only digits
+function parseDec(s: string): number {
+  return /^\d+$/.test(s) ? Number(s) : NaN;
+}
+
+// Picks the right way to read the request body, based on the headers
+function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyReader {
+  let bodyLen = -1;
+  const contentLen = fieldGet(req.headers, "Content-Length");
+  if (contentLen) {
+    bodyLen = parseDec(contentLen.toString("latin1"));
+    if (isNaN(bodyLen)) throw new HTTPError(400, "bad Content-Length.");
+  }
+  const bodyAllowed = !(req.method === "GET" || req.method === "HEAD");
+  const chunked =
+    fieldGet(req.headers, "Transfer-Encoding")?.equals(Buffer.from("chunked")) || false;
+  if (!bodyAllowed && (bodyLen > 0 || chunked)) {
+    throw new HTTPError(400, "HTTP body not allowed.");
+  }
+  if (!bodyAllowed) bodyLen = 0;
+
+  if (bodyLen >= 0) {
+    return readerFromConnLength(conn, buf, bodyLen);
+  } else if (chunked) {
+    throw new HTTPError(501, "TODO");
+  } else {
+    throw new HTTPError(501, "TODO");
   }
 }
 
-// Run a client and make sure the socket always gets cleaned up, even on errors.
+// Reads exactly `remain` bytes of body from the connection, piece by piece
+function readerFromConnLength(conn: TCPConn, buf: DynBuf, remain: number): BodyReader {
+  return {
+    length: remain,
+    read: async (): Promise<Buffer> => {
+      if (remain === 0) return Buffer.from("");
+      if (buf.length === 0) {
+        const data = await soRead(conn);
+        bufPush(buf, data);
+        if (data.length === 0) throw new Error("Unexpected EOF from HTTP body");
+      }
+      const consume = Math.min(buf.length, remain);
+      remain -= consume;
+      const data = Buffer.from(buf.data.subarray(0, consume));
+      bufPop(buf, consume);
+      return data;
+    },
+  };
+}
+
+// A body made from data already in memory: gives it all once, then says "done"
+function readerFromMemory(data: Buffer): BodyReader {
+  let done = false;
+  return {
+    length: data.length,
+    read: async (): Promise<Buffer> => {
+      if (done) return Buffer.from("");
+      done = true;
+      return data;
+    },
+  };
+}
+
+// Decides what to answer: /echo sends the body back, anything else says hello world
+async function handleReq(req: HTTPReq, body: BodyReader): Promise<HTTPRes> {
+  let resp: BodyReader;
+  switch (req.uri.toString("latin1")) {
+    case "/echo":
+      resp = body;
+      break;
+    default:
+      resp = readerFromMemory(Buffer.from("hello world.\n"));
+      break;
+  }
+  return {
+    code: 200,
+    headers: [Buffer.from("Server: my_first_http_server")],
+    body: resp,
+  };
+}
+
+// Sends the response header, then the body
+async function writeHTTPResp(conn: TCPConn, resp: HTTPRes): Promise<void> {
+  if (resp.body.length < 0) throw new Error("TODO: chunked encoding");
+  console.assert(!fieldGet(resp.headers, "Content-Length"));
+  resp.headers.push(Buffer.from(`Content-Length: ${resp.body.length}`));
+  await soWrite(conn, encodeHTTPResp(resp));
+  while (true) {
+    const data = await resp.body.read();
+    if (data.length === 0) break;
+    await soWrite(conn, data);
+  }
+}
+
+// Turns the response header into bytes, like "HTTP/1.1 200 OK\r\n..."
+function encodeHTTPResp(resp: HTTPRes): Buffer {
+  const reasons: Record<number, string> = {
+    200: "OK", 400: "Bad Request", 413: "Content Too Large",
+    501: "Not Implemented", 505: "HTTP Version Not Supported",
+  };
+  const lines: Buffer[] = [Buffer.from(`HTTP/1.1 ${resp.code} ${reasons[resp.code] || "Unknown"}\r\n`)];
+  for (const h of resp.headers) lines.push(h, Buffer.from("\r\n"));
+  lines.push(Buffer.from("\r\n"));
+  return Buffer.concat(lines);
+}
+
+// Handles one client: reads requests one after another and answers each
+async function serveClient(conn: TCPConn): Promise<void> {
+  const buf: DynBuf = { data: Buffer.alloc(0), length: 0 };
+  while (true) {
+    const msg: null | HTTPReq = cutMessage(buf);
+    if (!msg) {
+      const data = await soRead(conn);
+      bufPush(buf, data);
+      if (data.length === 0 && buf.length === 0) return;
+      if (data.length === 0) throw new HTTPError(400, "Unexpected EOF.");
+      continue;
+    }
+    const reqBody: BodyReader = readerFromReq(conn, buf, msg);
+    const res: HTTPRes = await handleReq(msg, reqBody);
+    await writeHTTPResp(conn, res);
+    if (msg.version === "1.0") return;
+    while ((await reqBody.read()).length > 0) {}
+  }
+}
+
+// Runs one client, sends an error page if something goes wrong, and always closes the socket
 async function newConn(socket: net.Socket): Promise<void> {
-  console.log("new connection", socket.remoteAddress, socket.remotePort);
+  const conn: TCPConn = soInit(socket);
   try {
-    await serveClient(socket);
+    await serveClient(conn);
   } catch (exc) {
     console.error("exception:", exc);
+    if (exc instanceof HTTPError) {
+      const resp: HTTPRes = {
+        code: exc.code,
+        headers: [],
+        body: readerFromMemory(Buffer.from(exc.message + "\n")),
+      };
+      try {
+        await writeHTTPResp(conn, resp);
+      } catch (exc) {}
+    }
   } finally {
     socket.destroy();
   }
 }
 
-// pauseOnConnect: new sockets start paused, so no data is lost before soInit
-//   attaches its handlers. We resume them ourselves in soRead().
-// allowHalfOpen: don't auto-close our side when the client stops sending.
-//   We decide when to close.
-const server = net.createServer({
-  allowHalfOpen: true,
-  pauseOnConnect: true,
-});
-
-server.on("connection", (socket: net.Socket) => {
-  // No await here on purpose: each client runs on its own, so one slow
-  // client doesn't hold up the others.
-  void newConn(socket);
-});
-
-server.on("error", (err: Error) => {
-  throw err;
-});
-
-server.listen({ host: "127.0.0.1", port: 1234 }, () => {
-  console.log("listening on 127.0.0.1:1234");
-});
+// Starts the server on 127.0.0.1:1234
+const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true, noDelay: true });
+server.on("connection", (socket: net.Socket) => void newConn(socket));
+server.on("error", (err: Error) => { throw err; });
+server.listen({ host: "127.0.0.1", port: 1234 }, () => console.log("listening on 127.0.0.1:1234"));
