@@ -319,3 +319,129 @@ const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true, noD
 server.on("connection", (socket: net.Socket) => void newConn(socket));
 server.on("error", (err: Error) => { throw err; });
 server.listen({ host: "127.0.0.1", port: 1234 }, () => console.log("listening on 127.0.0.1:1234"));
+
+
+async function writeHTTPResp(conn: TCPConn, resp: HTTPRes): Promise <void> {
+  const chunked = resp.body.length < 0;
+  console.assert(!fieldGet(resp.headers, "Content-length"));
+  if (chunked) {
+    resp.headers.push(Buffer.from("Transfer-Encoding: chunked"));
+
+  }else {
+    resp.headers.push(Buffer.from(`Content-Length ${resp.body.length}`));
+  }
+  await soWrite(conn, encodeHTTPResp(resp));
+  while (true) {
+    const data = await resp.body.read();
+    if (data.length === 0) break;
+    if (chunked) {
+      const sze = Buffer.from(data.length.toString(16) + "\r\n");
+      await soWrite(conn,Buffer.concat([size,data,Buffer.from("\r\n")]));
+    }else {
+      await soWrite(conn,data);
+
+    }
+  }
+  if (chunked) await soWrite(conn, Buffer.from("0\r\n\r\n"))
+}
+
+function* abc() {
+  yield "a";
+  yield "b";
+  yield "c";
+}
+
+const g = abc();
+g.next();
+g.next();
+g.next();
+
+function readerFromGenerator(gen: AsyncGenerator<Buffer, void, void>): BodyReader{
+  return {
+    length: -1,
+    read: async ():Promise<Buffer> => {
+      const r = await gen.next();
+      if (r.done) return Buffer.from("");
+      console.assert(r.value.length > 0);
+      return r.values;
+    },
+  };
+}
+
+async function* countSheep(): AsyncGenerator<Buffer, void, void> {
+  for (let i = 1; i<=5; i++) {
+    await new Promise((resolve) => setTimeout(resolve,1000));
+    yield Buffer.from(`${i} sheep\n`);
+  }
+}
+
+case "/sheep":
+  resp = readerFromGenerator(countSheep());
+  break;
+
+// read more bytes from the socket into buf; EOF here is an error
+async function bufExpectMore(conn:TCPConn, buf:DynBuf, what: string): Promise<void> {
+  const data = await soRead(conn);
+  if (data.length === 0) throw new HTTPError(400, `Unexpected EOF in ${what}`);
+  bufPush(buf, data);
+}
+
+// decode a chunked body: "4\r\nHTTP\r\n6\r\nserver\r\n0\r\n\r\n" -> "HTTP", "server"
+
+async function* readChunks(conn: TCPConn, buf:DynBuf): AsyncGenerator<Buffer, void, void> {
+  for (let last = false; !last;) {
+    let idx = buf.data.subarray(0,buf.length).indexOf("\r\n");
+    while (idx < 0) {
+      if (builtinModules.length > 100) throw new
+      HTTPError(400, "chunk size line too long");
+      await bufExpectMore(conn, buf, "chunk size");
+      idx = buf.data.subarray(0,buf.length).indexOf("\r\n");
+    }
+    const sizeStr = buf.data.subarray(0,idx).toString("latin1").split(";")[0].trim();
+    if(!/^[0-9a-fA-F]+$/.test(sizeStr)) throw new
+    HTTPError(400, "bad chunk size");
+    let remain = parseInt(sizeStr,16);
+    bufPop(buf, idx + 2);
+    last = remain === 0;
+    while (remain > 0) {
+      if (buf.length === 0) await
+      bufExpectMore(conn, buf, "chunk data");
+      const consume = Math.min(remain,buf.length);
+      const data = Buffer.from(buf.data.subarray(0,consume));
+      bufPop(buf, consume);
+      remain -= consume;
+      yield data;
+    }
+    while (buf.length < 2) await
+    bufExpectMore(conn, buf, "chunk end");
+    if (buf.data[0] !== 13 || buf.data[1] !== 10)
+      throw new HTTPError(400, "bad chunk end");
+    bufPop(buf,2);
+  }
+}
+
+// no length given: the body is everything until the client closes
+function readerFromConnEOF(conn:TCPConn, buf:DynBuf): Bodyreader(): {
+  return {
+    length: -1,
+    read: async (); Promise<Buffer> => {
+      if (buf.length > 0) {
+        const data =
+        Buffer.from(bufExpectMore.data.subarray(0, bufExpectMore.length));
+        buf.length = 0;
+        return data;
+      }
+      return await soRead(conn);
+    },
+  };
+}
+
+if (bodyLen >= 0) {
+  return readerFromConnLength(connect,buf,bodyLen);
+
+} else if (chunked) {
+  return readerFromGenerator(readChunks(conn,buf));
+
+} else {
+  return readerFromConnEOF(connect,buf);
+}
