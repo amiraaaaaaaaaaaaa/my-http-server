@@ -216,7 +216,7 @@ The response writer doesn't care where the bytes come from. Adding gzip was just
 
 **Clean up no matter what.** An open file has exactly one owner at a time. Every response body is closed in a `finally`, so a client that disconnects halfway through a download doesn't leave a file handle open.
 
-**Don't trust the input.** Header names and values are checked for illegal characters. `Content-Length` must be plain digits, because `parseInt("12abc")` quietly returns 12, a classic way to smuggle requests. GET can't have a body. Headers are capped at 8 KB and WebSocket messages at 1 MB. `/files/../secret` gets a 404.
+**Don't trust the input.** Header names and values are checked for illegal characters. `Content-Length` must be plain digits, because `parseInt("12abc")` quietly returns 12. A request with both `Content-Length` and `Transfer-Encoding`, or two `Content-Length` headers, is refused with `400`, because that disagreement is how request smuggling works. A request with neither has no body. GET can't have a body. Headers are capped at 8 KB and WebSocket messages at 1 MB. `/files/../secret` gets a 404.
 
 **Don't let slow clients hold connections hostage.** A classic attack called *slowloris* opens lots of connections and sends the header one byte every few seconds, so the server waits forever. Here the whole header has to arrive within 10 seconds, or the client gets a `408` and is disconnected. A connection where nothing moves for 30 seconds, in either direction, is closed. That covers a stalled upload, or a client that stops reading a download. WebSocket connections are exempt from the idle timeout, because people in a chat are often quiet.
 
@@ -249,6 +249,14 @@ Measured on my laptop (Intel i5-12450H, 12 threads, 16 GB, Windows 11) with [aut
 ## Problems I ran into
 
 **The header size limit that only worked half the time.** I limit headers to 8 KB, so nobody can send a huge header and eat memory. When I tested a 9 KB header with curl, it went straight through with a `200`. It turned out my check only ran while the server was still waiting for the end of the header. If the whole header arrived in one TCP read, the server found the end right away and never checked the size. The fix was one extra line: check the size again once the end is found. I added a test for it, so it can't come back.
+
+**A request smuggling hole, plus three smaller parsing bugs.** A review of my code said my body parsing was too trusting, so I sent raw requests at my own server to check. All four problems were real:
+- A request with `Content-Length: 5` *and* `Transfer-Encoding: chunked` was read using the length. The leftover bytes then ran as a second, hidden request. A proxy in front of my server would only see one request, so an attacker could sneak the second one past it. That's request smuggling, the thing I said I was protecting against.
+- A POST with no length header made the server read "until the client closes", so the next request on the same connection was eaten as the body. Only responses can be read that way. A request with no length has an empty body.
+- `Connection: close` was ignored, and the connection stayed open.
+- `Transfer-Encoding: Chunked` with a capital C wasn't recognised, because I compared the bytes exactly. Header values like this aren't case-sensitive.
+
+The fix is a few lines in one function. Both headers together, or two different lengths, get a `400`. No length means no body. `Connection: close` closes after the response. The transfer coding is lowercased and split on commas, and anything other than plain `chunked` gets `501 Not Implemented`. Each bug has a test that failed before the fix and passes now.
 
 **Links with `?something` gave a 404.** When I built the chat page, `chat.html?name=alice` returned "Not Found". The server was looking for a file literally named `chat.html?name=alice`. The query string has to be cut off before looking up the file. I only noticed because I used my own server for something real.
 

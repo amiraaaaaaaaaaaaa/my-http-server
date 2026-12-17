@@ -201,6 +201,45 @@ test("pipelined requests both get answers", async () => {
   assert.ok(res.endsWith("abc"));
 });
 
+test("Content-Length plus chunked is rejected (no smuggling)", async () => {
+  const res = await sendRaw(
+    "POST /echo HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n",
+  );
+  assert.ok(res.startsWith("HTTP/1.1 400"));
+  assert.strictEqual(res.split("HTTP/1.1").length - 1, 1); // the hidden request never runs
+});
+
+test("two Content-Length headers are rejected", async () => {
+  const res = await sendRaw("POST /echo HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nabcde");
+  assert.ok(res.startsWith("HTTP/1.1 400"));
+});
+
+test("POST with no length has an empty body", async () => {
+  const res = await sendRaw("POST /echo HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n");
+  assert.strictEqual(res.split("HTTP/1.1 200 OK").length - 1, 2); // the GET is its own request
+  assert.ok(res.endsWith("hello world.\n"));
+});
+
+test("Connection: close closes the connection", async () => {
+  const { closed } = holdOpen("GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+  const res = await Promise.race([closed, sleep(500).then(() => "still open")]); // before the 1 s header timeout
+  assert.ok(res.startsWith("HTTP/1.1 200 OK"));
+  assert.match(res, /Connection: close/);
+});
+
+test("Transfer-Encoding is not case-sensitive", async () => {
+  const res = await sendRaw("POST /echo HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n4\r\nHTTP\r\n0\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 200 OK"));
+  assert.ok(res.endsWith("\r\n\r\n4\r\nHTTP\r\n0\r\n\r\n")); // decoded "HTTP", sent back chunked
+});
+
+test("unsupported transfer coding is 501, chunked not last is 400", async () => {
+  const gz = await sendRaw("POST /echo HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n");
+  assert.ok(gz.startsWith("HTTP/1.1 501"));
+  const bad = await sendRaw("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n");
+  assert.ok(bad.startsWith("HTTP/1.1 400"));
+});
+
 test("stalled upload is closed by the idle timeout", { skip: external }, async () => {
   const start = Date.now();
   const { closed } = holdOpen("POST /echo HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");

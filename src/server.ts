@@ -172,13 +172,27 @@ function validateHeader(h: Buffer): boolean {
 
 // header names are case-insensitive
 function fieldGet(headers: Buffer[], key: string): null | Buffer {
+  return fieldGetAll(headers, key)[0] ?? null;
+}
+
+// every value of a header that may appear more than once
+function fieldGetAll(headers: Buffer[], key: string): Buffer[] {
+  const out: Buffer[] = [];
   for (const h of headers) {
     const colon = h.indexOf(":");
     if (h.subarray(0, colon).toString("latin1").toLowerCase() === key.toLowerCase()) {
-      return Buffer.from(h.subarray(colon + 1).toString("latin1").trim(), "latin1");
+      out.push(Buffer.from(h.subarray(colon + 1).toString("latin1").trim(), "latin1"));
     }
   }
-  return null;
+  return out;
+}
+
+// does the client want the connection closed after this request?
+function wantsClose(req: HTTPReq): boolean {
+  const tokens = fieldGetAll(req.headers, "Connection")
+    .flatMap((v) => v.toString("latin1").toLowerCase().split(","))
+    .map((t) => t.trim());
+  return tokens.includes("close") || req.version === "1.0"; // 1.0 keep-alive not supported
 }
 
 // digits only, unlike parseInt("12abc") === 12
@@ -187,27 +201,27 @@ function parseDec(s: string): number {
 }
 
 function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyReader {
-  let bodyLen = -1;
-  const contentLen = fieldGet(req.headers, "Content-Length");
-  if (contentLen) {
-    bodyLen = parseDec(contentLen.toString("latin1"));
+  const lens = fieldGetAll(req.headers, "Content-Length");
+  const te = fieldGet(req.headers, "Transfer-Encoding");
+  if (lens.length > 1) throw new HTTPError(400, "more than one Content-Length.");
+  // both at once is how request smuggling works: refuse instead of guessing
+  if (lens.length && te) throw new HTTPError(400, "Content-Length and Transfer-Encoding together.");
+  let bodyLen = 0; // no length and no chunked: a request has no body
+  let chunked = false;
+  if (lens.length) {
+    bodyLen = parseDec(lens[0].toString("latin1"));
     if (isNaN(bodyLen)) throw new HTTPError(400, "bad Content-Length.");
+  } else if (te) {
+    const codings = te.toString("latin1").toLowerCase().split(",").map((c) => c.trim());
+    if (codings[codings.length - 1] !== "chunked") throw new HTTPError(400, "chunked must be last.");
+    if (codings.length > 1) throw new HTTPError(501, "only chunked is supported.");
+    chunked = true;
   }
   const bodyAllowed = !(req.method === "GET" || req.method === "HEAD");
-  const chunked =
-    fieldGet(req.headers, "Transfer-Encoding")?.equals(Buffer.from("chunked")) || false;
   if (!bodyAllowed && (bodyLen > 0 || chunked)) {
     throw new HTTPError(400, "HTTP body not allowed.");
   }
-  if (!bodyAllowed) bodyLen = 0;
-
-  if (bodyLen >= 0) {
-    return readerFromConnLength(conn, buf, bodyLen);
-  } else if (chunked) {
-    return readerFromGenerator(readChunks(conn, buf));
-  } else {
-    return readerFromConnEOF(conn, buf);
-  }
+  return chunked ? readerFromGenerator(readChunks(conn, buf)) : readerFromConnLength(conn, buf, bodyLen);
 }
 
 // read more bytes from the socket into buf; EOF here is an error
@@ -243,21 +257,6 @@ async function* readChunks(conn: TCPConn, buf: DynBuf): AsyncGenerator<Buffer, v
     if (buf.data[0] !== 13 || buf.data[1] !== 10) throw new HTTPError(400, "bad chunk end");
     bufPop(buf, 2);
   }
-}
-
-// no length given: the body is everything until the client closes
-function readerFromConnEOF(conn: TCPConn, buf: DynBuf): BodyReader {
-  return {
-    length: -1,
-    read: async (): Promise<Buffer> => {
-      if (buf.length > 0) {
-        const data = Buffer.from(buf.data.subarray(0, buf.length));
-        buf.length = 0;
-        return data;
-      }
-      return await soRead(conn);
-    },
-  };
 }
 
 // turn a generator into a BodyReader of unknown length
@@ -809,13 +808,15 @@ async function serveClient(conn: TCPConn): Promise<void> {
     }
     const reqBody: BodyReader = readerFromReq(conn, buf, msg);
     const res: HTTPRes = compressResp(msg, await handleReq(msg, reqBody));
+    const close = wantsClose(msg) || shuttingDown;
+    if (close) res.headers.push(Buffer.from("Connection: close"));
     try {
       await writeHTTPResp(conn, res, msg.method === "HEAD");
     } finally {
       await res.body.close?.(); // always clean up, even on errors
     }
     logRequest(msg, res.code, start);
-    if (msg.version === "1.0" || shuttingDown) return;
+    if (close) return;
     // read what's left of the body, so the next request starts at the right place
     while ((await reqBody.read()).length > 0) {}
   }
@@ -841,7 +842,7 @@ async function newConn(socket: net.Socket): Promise<void> {
     if (exc instanceof HTTPError) {
       const resp: HTTPRes = {
         code: exc.code,
-        headers: [],
+        headers: [Buffer.from("Connection: close")],
         body: readerFromMemory(Buffer.from(exc.message + "\n")),
       };
       try {
