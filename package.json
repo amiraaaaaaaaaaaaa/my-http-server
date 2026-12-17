@@ -1,5 +1,19 @@
 {
+  "name": "my-http-server",
+  "version": "1.0.0",
+  "description": "An HTTP/1.1 and WebSocket server written from scratch on raw TCP sockets",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test src/server-test.ts",
+    "typecheck": "tsc"
+  },
   "devDependencies": {
-    "@types/node": "^26.6.11"
+    "@types/node": "^26.6.11",
+    "typescript": "^5.9.3"
   }
 }

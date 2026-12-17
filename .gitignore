@@ -45,3 +45,10 @@ coverage/
 *.swo
 .DS_Store
 Thumbs.db
+
+# Test files from the README/guide commands
+bigfile.bin
+echoed*.bin
+
+# private key for local HTTPS, never commit
+certs/
