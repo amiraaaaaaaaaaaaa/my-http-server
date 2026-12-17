@@ -1,0 +1,250 @@
+import { test, before, after } from "node:test";
+import assert from "node:assert";
+import * as net from "net";
+import * as fs from "fs";
+import { spawn, type ChildProcess } from "child_process";
+
+// With PORT set, test a server you started yourself. Otherwise start one just for the tests,
+// with short timeouts and a small connection limit so those can be tested quickly.
+const external = !!process.env.PORT;
+const PORT = Number(process.env.PORT) || 3234;
+const TLS_PORT = Number(process.env.TLS_PORT) || 3235;
+const HEADER_TIMEOUT = external ? 10_000 : 1_000;
+const testEnv = { WORKERS: "1", LOG: "0", HEADER_TIMEOUT_MS: "1000", IDLE_TIMEOUT_MS: "2000", MAX_CONNS: "20" };
+fs.writeFileSync("files/range.txt", "hello");
+
+// run src/server.ts and wait until it says it's listening
+function startServer(env: Record<string, string>): Promise<ChildProcess> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--no-warnings", "src/server.ts"], {
+      env: { ...process.env, ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout!.on("data", (d: Buffer) => d.toString().includes("listening") && resolve(child));
+    child.on("exit", (code) => reject(new Error(`server exited with ${code}`)));
+  });
+}
+
+let server: ChildProcess | null = null;
+before(async () => {
+  if (!external) server = await startServer({ ...testEnv, PORT: String(PORT), TLS_PORT: String(TLS_PORT) });
+});
+after(() => {
+  server?.kill();
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// sends raw bytes to the server and returns everything it answers
+function sendRaw(raw: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(PORT, "127.0.0.1");
+    let answer = "";
+    socket.on("connect", () => socket.end(raw));
+    socket.on("data", (data) => (answer += data.toString("latin1")));
+    socket.on("end", () => resolve(answer));
+    socket.on("error", reject);
+  });
+}
+
+// open a connection, write some bytes and keep it open; resolves with what came back when it closes
+function holdOpen(raw: string, port = PORT): { socket: net.Socket; closed: Promise<string> } {
+  const socket = net.connect(port, "127.0.0.1");
+  socket.on("error", () => {});
+  if (raw) socket.write(raw);
+  let answer = "";
+  socket.on("data", (data) => (answer += data.toString("latin1")));
+  const closed = new Promise<string>((resolve) => socket.on("close", () => resolve(answer)));
+  return { socket, closed };
+}
+
+test("GET / says hello world", async () => {
+  const res = await sendRaw("GET / HTTP/1.0\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 200 OK"));
+  assert.ok(res.endsWith("hello world.\n"));
+});
+
+test("echo with Content-Length", async () => {
+  const res = await sendRaw("POST /echo HTTP/1.0\r\nContent-Length: 3\r\n\r\nabc");
+  assert.ok(res.includes("Content-Length: 3"));
+  assert.ok(res.endsWith("\r\n\r\nabc"));
+});
+
+test("echo with chunked body", async () => {
+  const res = await sendRaw(
+    "POST /echo HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nHTTP\r\n6\r\nserver\r\n0\r\n\r\n"
+  );
+  assert.ok(res.includes("Transfer-Encoding: chunked"));
+  assert.ok(res.endsWith("4\r\nHTTP\r\n6\r\nserver\r\n0\r\n\r\n"));
+});
+
+test("serves a file", async () => {
+  const res = await sendRaw("GET /files/test.txt HTTP/1.0\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 200 OK"));
+  assert.ok(res.includes("hello"));
+});
+
+test("missing file is 404", async () => {
+  const res = await sendRaw("GET /files/nope.txt HTTP/1.0\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 404 Not Found"));
+});
+
+test("cannot escape files folder", async () => {
+  const res = await sendRaw("GET /files/../package.json HTTP/1.0\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 404"));
+});
+
+test("bad request line is 400", async () => {
+  const res = await sendRaw("hello\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 400 Bad Request"));
+});
+
+test("two requests on one connection (keep-alive)", async () => {
+  const res = await sendRaw("GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n");
+  assert.strictEqual(res.split("hello world.").length - 1, 2);
+});
+
+
+test("range 1-3 gives 206 and 'ell'", async () => {
+  const res = await sendRaw("GET /files/range.txt HTTP/1.0\r\nRange: bytes=1-3\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 206 Partial Content"));
+  assert.ok(res.includes("Content-Range: bytes 1-3/5"));
+  assert.ok(res.endsWith("\r\n\r\nell"));
+});
+
+test("last 2 bytes gives 'lo'", async () => {
+  const res = await sendRaw("GET /files/range.txt HTTP/1.0\r\nRange: bytes=-2\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 206"));
+  assert.ok(res.endsWith("\r\n\r\nlo"));
+});
+
+test("range past the end is 416", async () => {
+  const res = await sendRaw("GET /files/range.txt HTTP/1.0\r\nRange: bytes=100-\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 416"));
+});
+
+test("header over 8 KB is 413", async () => {
+  const res = await sendRaw(`GET / HTTP/1.0\r\nX-Big: ${"a".repeat(9000)}\r\n\r\n`);
+  assert.ok(res.startsWith("HTTP/1.1 413"));
+});
+
+test("HEAD has headers but no body", async () => {
+  const res = await sendRaw("HEAD /files/range.txt HTTP/1.0\r\n\r\n");
+  assert.ok(res.includes("Content-Length: 5"));
+  assert.ok(res.endsWith("\r\n\r\n"));
+});
+
+test("same ETag gives 304", async () => {
+  const first = await sendRaw("GET /files/range.txt HTTP/1.0\r\n\r\n");
+  const etag = /ETag: (.*)\r\n/.exec(first)![1];
+  const res = await sendRaw(`GET /files/range.txt HTTP/1.0\r\nIf-None-Match: ${etag}\r\n\r\n`);
+  assert.ok(res.startsWith("HTTP/1.1 304"));
+});
+
+test("gzip when asked", async () => {
+  const res = await sendRaw("GET /files/range.txt HTTP/1.0\r\nAccept-Encoding: gzip\r\n\r\n");
+  assert.ok(res.includes("Content-Encoding: gzip"));
+});
+
+test("slow header gets 408", { timeout: 15_000 }, async () => {
+  const start = Date.now();
+  const res = await new Promise<string>((resolve) => {
+    const socket = net.connect(PORT, "127.0.0.1");
+    let answer = "";
+    socket.write("GET / HTTP/1.1\r\n"); // never finish the header
+    socket.on("data", (data) => (answer += data.toString("latin1")));
+    socket.on("close", () => resolve(answer));
+    socket.on("error", () => resolve(answer));
+  });
+  assert.ok(res.startsWith("HTTP/1.1 408"));
+  assert.ok(Date.now() - start >= HEADER_TIMEOUT - 500);
+});
+
+test("websocket chat sends the message back", async () => {
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+  const got = await new Promise<string>((resolve) => {
+    ws.onopen = () => ws.send("hi");
+    ws.onmessage = (e) => resolve(String(e.data));
+  });
+  ws.close();
+  assert.strictEqual(got, "hi");
+});
+
+test("https works (needs certs/)", { skip: !fs.existsSync("certs/cert.pem") }, async () => {
+  const tls = await import("node:tls");
+  const res = await new Promise<string>((resolve, reject) => {
+    const socket = tls.connect({ host: "127.0.0.1", port: TLS_PORT, rejectUnauthorized: false }, () =>
+      socket.end("GET / HTTP/1.0\r\n\r\n"),
+    );
+    let answer = "";
+    socket.on("data", (data) => (answer += data.toString("latin1")));
+    socket.on("end", () => resolve(answer));
+    socket.on("error", reject);
+  });
+  assert.ok(res.endsWith("hello world.\n"));
+});
+
+test("query string is ignored when finding the file", async () => {
+  const res = await sendRaw("GET /files/range.txt?v=2 HTTP/1.0\r\n\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 200 OK"));
+  assert.ok(res.endsWith("\r\n\r\nhello"));
+});
+
+test("files get a Content-Type", async () => {
+  const res = await sendRaw("GET /files/range.txt HTTP/1.0\r\n\r\n");
+  assert.ok(res.includes("Content-Type: text/plain; charset=utf-8"));
+});
+
+test("pipelined requests both get answers", async () => {
+  const res = await sendRaw("GET / HTTP/1.1\r\n\r\nPOST /echo HTTP/1.0\r\nContent-Length: 3\r\n\r\nabc");
+  assert.strictEqual(res.split("HTTP/1.1 200 OK").length - 1, 2);
+  assert.ok(res.endsWith("abc"));
+});
+
+test("stalled upload is closed by the idle timeout", { skip: external }, async () => {
+  const start = Date.now();
+  const { closed } = holdOpen("POST /echo HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
+  await closed;
+  const took = Date.now() - start;
+  assert.ok(took >= 1_700 && took < 5_000, `closed after ${took} ms`);
+});
+
+test("past the connection limit you get 503", { skip: external }, async () => {
+  const held = Array.from({ length: 20 }, () => holdOpen(""));
+  await sleep(300);
+  const res = await sendRaw("GET / HTTP/1.0\r\n\r\n");
+  held.forEach((h) => h.socket.destroy());
+  assert.ok(res.startsWith("HTTP/1.1 503"), res);
+  await sleep(300);
+  assert.ok((await sendRaw("GET / HTTP/1.0\r\n\r\n")).startsWith("HTTP/1.1 200"));
+});
+
+test("chat reaches everyone across 2 workers", { skip: external }, async (t) => {
+  const multi = await startServer({ ...testEnv, WORKERS: "2", PORT: String(PORT + 10), TLS_PORT: String(TLS_PORT + 10) });
+  t.after(() => multi.kill());
+  await sleep(500); // let both workers start
+  const clients = Array.from({ length: 8 }, () => new WebSocket(`ws://127.0.0.1:${PORT + 10}/ws`));
+  await Promise.all(clients.map((c) => new Promise((r) => (c.onopen = r))));
+  let got = 0;
+  clients.forEach((c) => (c.onmessage = () => got++));
+  clients[0].send("hello everyone");
+  await sleep(500);
+  clients.forEach((c) => c.close());
+  assert.strictEqual(got, 8);
+});
+
+// Windows can't send a real SIGTERM to another process, so this one runs on Linux and macOS
+test("shutdown lets a request in progress finish", { skip: external || process.platform === "win32" }, async () => {
+  const port = PORT + 20;
+  const child = await startServer({ ...testEnv, PORT: String(port), TLS_PORT: String(TLS_PORT + 20) });
+  const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)));
+  const idle = holdOpen("", port); // a keep-alive connection doing nothing
+  const busy = holdOpen("POST /echo HTTP/1.1\r\nContent-Length: 10\r\n\r\n01234", port);
+  await sleep(200);
+  child.kill("SIGTERM");
+  await idle.closed; // closed right away, nothing to finish
+  busy.socket.write("56789"); // the rest of the upload still arrives
+  const res = await busy.closed;
+  assert.ok(res.endsWith("0123456789"), res);
+  assert.strictEqual(await exited, 0);
+});
