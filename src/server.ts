@@ -197,7 +197,7 @@ function wantsClose(req: HTTPReq): boolean {
 
 // digits only, unlike parseInt("12abc") === 12
 function parseDec(s: string): number {
-  return /^\d+$/.test(s) ? Number(s) : NaN;
+  return /^\d{1,15}$/.test(s) ? Number(s) : NaN; // 15 digits: still an exact number
 }
 
 function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyReader {
@@ -241,7 +241,7 @@ async function* readChunks(conn: TCPConn, buf: DynBuf): AsyncGenerator<Buffer, v
       idx = buf.data.subarray(0, buf.length).indexOf("\r\n");
     }
     const sizeStr = buf.data.subarray(0, idx).toString("latin1").split(";")[0].trim();
-    if (!/^[0-9a-fA-F]+$/.test(sizeStr)) throw new HTTPError(400, "bad chunk size");
+    if (!/^[0-9a-fA-F]{1,12}$/.test(sizeStr)) throw new HTTPError(400, "bad chunk size"); // 12 hex digits fit a safe number
     let remain = parseInt(sizeStr, 16);
     bufPop(buf, idx + 2);
     last = remain === 0;
@@ -253,9 +253,27 @@ async function* readChunks(conn: TCPConn, buf: DynBuf): AsyncGenerator<Buffer, v
       remain -= consume;
       yield data;
     }
+    if (last) return await skipTrailers(conn, buf);
     while (buf.length < 2) await bufExpectMore(conn, buf, "chunk end");
     if (buf.data[0] !== 13 || buf.data[1] !== 10) throw new HTTPError(400, "bad chunk end");
     bufPop(buf, 2);
+  }
+}
+
+// after the 0 chunk: skip optional trailer lines ("Name: value") up to the empty line
+async function skipTrailers(conn: TCPConn, buf: DynBuf): Promise<void> {
+  let total = 0;
+  while (true) {
+    let idx = buf.data.subarray(0, buf.length).indexOf("\r\n");
+    while (idx < 0) {
+      if (buf.length > kMaxHeaderLen) throw new HTTPError(413, "trailers too large");
+      await bufExpectMore(conn, buf, "chunk trailer");
+      idx = buf.data.subarray(0, buf.length).indexOf("\r\n");
+    }
+    bufPop(buf, idx + 2);
+    if (idx === 0) return;
+    total += idx + 2;
+    if (total > kMaxHeaderLen) throw new HTTPError(413, "trailers too large");
   }
 }
 
@@ -807,11 +825,17 @@ async function serveClient(conn: TCPConn): Promise<void> {
       return await wsServe(conn, buf, msg, chatHandler); // this connection is not HTTP anymore
     }
     const reqBody: BodyReader = readerFromReq(conn, buf, msg);
+    if (reqBody.length !== 0 && fieldGet(msg.headers, "Expect")?.toString("latin1").toLowerCase() === "100-continue") {
+      await soWrite(conn, Buffer.from("HTTP/1.1 100 Continue\r\n\r\n")); // "go ahead, send the body"
+    }
     const res: HTTPRes = compressResp(msg, await handleReq(msg, reqBody));
     const close = wantsClose(msg) || shuttingDown;
     if (close) res.headers.push(Buffer.from("Connection: close"));
     try {
       await writeHTTPResp(conn, res, msg.method === "HEAD");
+    } catch (exc) {
+      // the status line is already out: a second response would be garbage, so just close
+      throw exc instanceof HTTPError ? new Error(exc.message) : exc;
     } finally {
       await res.body.close?.(); // always clean up, even on errors
     }

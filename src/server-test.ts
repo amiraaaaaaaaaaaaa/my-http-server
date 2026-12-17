@@ -240,6 +240,35 @@ test("unsupported transfer coding is 501, chunked not last is 400", async () => 
   assert.ok(bad.startsWith("HTTP/1.1 400"));
 });
 
+test("chunked body with trailer lines works, and keep-alive continues", async () => {
+  const res = await sendRaw("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\nX-T: 1\r\n\r\nGET / HTTP/1.1\r\n\r\n");
+  assert.strictEqual(res.split("HTTP/1.1 200 OK").length - 1, 2);
+  assert.ok(res.includes("4\r\nabcd\r\n0\r\n\r\n"));
+});
+
+test("absurd lengths are 400, not echoed back", async () => {
+  const cl = await sendRaw("POST /echo HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\nabc");
+  assert.ok(cl.startsWith("HTTP/1.1 400"));
+  const chunk = await sendRaw("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffffff\r\nab");
+  assert.ok(!chunk.includes("\r\nab\r\n")); // the bad chunk is never passed on
+  assert.strictEqual(chunk.split("HTTP/1.1").length - 1, 1);
+});
+
+test("an error after the response started closes instead of sending a 2nd response", async () => {
+  const res = await sendRaw("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\nzz\r\n");
+  assert.ok(res.startsWith("HTTP/1.1 200 OK"));
+  assert.strictEqual(res.split("HTTP/1.1").length - 1, 1);
+});
+
+test("Expect: 100-continue gets a 100 before the body", async () => {
+  const { socket, closed } = holdOpen("POST /echo HTTP/1.1\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n");
+  await sleep(200);
+  socket.write("hi");
+  const res = await closed;
+  assert.ok(res.startsWith("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK"));
+  assert.ok(res.endsWith("hi"));
+});
+
 test("stalled upload is closed by the idle timeout", { skip: external }, async () => {
   const start = Date.now();
   const { closed } = holdOpen("POST /echo HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
