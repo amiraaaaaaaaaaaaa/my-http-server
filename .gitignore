@@ -52,3 +52,5 @@ echoed*.bin
 
 # private key for local HTTPS, never commit
 certs/
+*.pem
+*.key

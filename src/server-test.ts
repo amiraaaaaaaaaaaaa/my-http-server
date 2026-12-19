@@ -2,6 +2,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert";
 import * as net from "net";
 import * as fs from "fs";
+import * as crypto from "crypto";
 import { spawn, type ChildProcess } from "child_process";
 
 // With PORT set, test a server you started yourself. Otherwise start one just for the tests,
@@ -10,7 +11,8 @@ const external = !!process.env.PORT;
 const PORT = Number(process.env.PORT) || 3234;
 const TLS_PORT = Number(process.env.TLS_PORT) || 3235;
 const HEADER_TIMEOUT = external ? 10_000 : 1_000;
-const testEnv = { WORKERS: "1", LOG: "0", HEADER_TIMEOUT_MS: "1000", IDLE_TIMEOUT_MS: "2000", MAX_CONNS: "20" };
+const testEnv = { WORKERS: "1", LOG: "0", HEADER_TIMEOUT_MS: "1000", IDLE_TIMEOUT_MS: "2000", MAX_CONNS: "20", MAX_BODY: String(1024 * 1024) };
+const MAX_BODY = 1024 * 1024;
 fs.writeFileSync("files/range.txt", "hello");
 
 // run src/server.ts and wait until it says it's listening
@@ -315,4 +317,169 @@ test("shutdown lets a request in progress finish", { skip: external || process.p
   const res = await busy.closed;
   assert.ok(res.endsWith("0123456789"), res);
   assert.strictEqual(await exited, 0);
+});
+
+// --- malformed requests ---
+
+// sends one bad request and checks it gets exactly one error answer and the connection is closed
+async function expectRejected(raw: string, code = 400): Promise<void> {
+  const res = await sendRaw(raw);
+  assert.ok(res.startsWith(`HTTP/1.1 ${code}`), `${JSON.stringify(raw)} -> ${res.slice(0, 40)}`);
+  assert.strictEqual(res.split("HTTP/1.1 ").length - 1, 1);
+}
+
+test("bad characters in header names are 400", async () => {
+  const names = ["Bad Header", "X@Y", "X(Y)", "X\x01Y", "H\xe9llo", "", "Host ", "Host\t", "X/Y"];
+  for (const n of names) await expectRejected(`GET / HTTP/1.1\r\n${n}: x\r\n\r\n`);
+});
+
+test("header line with no colon is 400", async () => {
+  await expectRejected("GET / HTTP/1.1\r\nHost localhost\r\n\r\n");
+});
+
+test("control characters in header values are 400, tab is fine", async () => {
+  for (const v of ["a\x00b", "a\rb", "a\x7fb", "a\x1bb", "a\x0bb"]) {
+    await expectRejected(`GET / HTTP/1.1\r\nX-Test: ${v}\r\n\r\n`);
+  }
+  assert.ok((await sendRaw("GET / HTTP/1.0\r\nX-Test: a\tb\r\n\r\n")).startsWith("HTTP/1.1 200"));
+});
+
+test("folded (obs-fold) header line is 400", async () => {
+  await expectRejected("GET / HTTP/1.1\r\nX-Test: a\r\n  b\r\n\r\n");
+  await expectRejected("GET / HTTP/1.1\r\nX-Test: a\r\n\tb\r\n\r\n");
+});
+
+test("malformed request lines are 400, unknown version is 505", async () => {
+  const lines = ["GET  / HTTP/1.1", "get / HTTP/1.1", "GET / HTTP/1.1 x", "GET /", "/ HTTP/1.1", " GET / HTTP/1.1", "GET\t/ HTTP/1.1", ""];
+  for (const l of lines) await expectRejected(`${l}\r\nHost: x\r\n\r\n`);
+  await expectRejected("GET / HTTP/2.0\r\n\r\n", 505);
+});
+
+test("bad Content-Length values are 400", async () => {
+  for (const v of ["-1", "abc", "12, 13", "3, 3", "1e3", "+5", "0x10", "", "3 3"]) {
+    await expectRejected(`POST /echo HTTP/1.1\r\nContent-Length: ${v}\r\n\r\nabc`);
+  }
+});
+
+test("server still works after all the bad requests", async () => {
+  assert.ok((await sendRaw("GET / HTTP/1.0\r\n\r\n")).startsWith("HTTP/1.1 200"));
+});
+
+// --- many clients at once ---
+
+// sends bytes in pieces on one connection and returns all the bytes that come back
+function sendBuf(parts: Buffer[], port = PORT): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    const got: Buffer[] = [];
+    socket.on("connect", async () => {
+      for (const p of parts) if (!socket.write(p)) await new Promise((r) => socket.once("drain", r));
+      socket.end();
+    });
+    socket.on("data", (d: Buffer) => got.push(d));
+    socket.on("close", () => resolve(Buffer.concat(got)));
+    socket.on("error", reject);
+  });
+}
+
+// splits a response into head and body, decoding a chunked body
+function parseResp(res: Buffer): { head: string; body: Buffer } {
+  const idx = res.indexOf("\r\n\r\n");
+  const head = res.subarray(0, idx).toString("latin1");
+  let rest = res.subarray(idx + 4);
+  if (!/transfer-encoding: chunked/i.test(head)) return { head, body: rest };
+  const out: Buffer[] = [];
+  while (true) {
+    const eol = rest.indexOf("\r\n");
+    const size = parseInt(rest.subarray(0, eol).toString(), 16);
+    if (size === 0) break;
+    out.push(rest.subarray(eol + 2, eol + 2 + size));
+    rest = rest.subarray(eol + 2 + size + 2);
+  }
+  return { head, body: Buffer.concat(out) };
+}
+
+const sha = (b: Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+
+test("200 clients at once, each with 5 keep-alive requests, all answered in order", { skip: external, timeout: 30_000 }, async (t) => {
+  const port = PORT + 30;
+  const busy = await startServer({ ...testEnv, MAX_CONNS: "1000", PORT: String(port), TLS_PORT: String(TLS_PORT + 30) });
+  t.after(() => busy.kill());
+  const stalled = holdOpen("GET / HTTP/1.1\r\nHost: x\r\n", port); // a slow client must not hold up the rest
+  const one = async (c: number): Promise<void> => {
+    let raw = "";
+    for (let r = 0; r < 5; r++) {
+      const body = `client ${c} request ${r}`;
+      const close = r === 4 ? "Connection: close\r\n" : "";
+      raw += `POST /echo HTTP/1.1\r\nContent-Length: ${body.length}\r\n${close}\r\n${body}`;
+    }
+    const res = (await sendBuf([Buffer.from(raw)], port)).toString("latin1");
+    const bodies = res.split("HTTP/1.1 200 OK").slice(1).map((r) => r.split("\r\n\r\n")[1]);
+    assert.deepStrictEqual(bodies, [0, 1, 2, 3, 4].map((r) => `client ${c} request ${r}`));
+  };
+  await Promise.all(Array.from({ length: 200 }, (_, c) => one(c)));
+  stalled.socket.destroy();
+});
+
+test("50 chunked uploads at once all come back intact", { skip: external, timeout: 30_000 }, async (t) => {
+  const port = PORT + 40;
+  const busy = await startServer({ ...testEnv, MAX_CONNS: "1000", PORT: String(port), TLS_PORT: String(TLS_PORT + 40) });
+  t.after(() => busy.kill());
+  const one = async (): Promise<void> => {
+    const data = crypto.randomBytes(200_000);
+    const parts = [Buffer.from("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")];
+    for (let i = 0; i < data.length; i += 16_384) {
+      const piece = data.subarray(i, i + 16_384);
+      parts.push(Buffer.from(piece.length.toString(16) + "\r\n"), piece, Buffer.from("\r\n"));
+    }
+    parts.push(Buffer.from("0\r\n\r\n"));
+    const { body } = parseResp(await sendBuf(parts, port));
+    assert.strictEqual(sha(body), sha(data));
+  };
+  await Promise.all(Array.from({ length: 50 }, one));
+});
+
+// --- big bodies and the body size limit ---
+
+test("body exactly at the limit round-trips intact (Content-Length)", async () => {
+  const data = crypto.randomBytes(MAX_BODY);
+  const head = Buffer.from(`POST /echo HTTP/1.1\r\nContent-Length: ${data.length}\r\nConnection: close\r\n\r\n`);
+  const { head: h, body } = parseResp(await sendBuf([head, data]));
+  assert.ok(h.startsWith("HTTP/1.1 200"));
+  assert.strictEqual(sha(body), sha(data));
+});
+
+test("body exactly at the limit round-trips intact (chunked)", async () => {
+  const data = crypto.randomBytes(MAX_BODY);
+  const parts = [Buffer.from("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")];
+  for (let i = 0; i < data.length; i += 65_536) {
+    parts.push(Buffer.from("10000\r\n"), data.subarray(i, i + 65_536), Buffer.from("\r\n"));
+  }
+  parts.push(Buffer.from("0\r\n\r\n"));
+  const { body } = parseResp(await sendBuf(parts));
+  assert.strictEqual(sha(body), sha(data));
+});
+
+test("Content-Length one byte over the limit is 413, before any body is read", async () => {
+  await expectRejected(`POST /echo HTTP/1.1\r\nContent-Length: ${MAX_BODY + 1}\r\n\r\n`, 413);
+  const res = await sendRaw(`POST /echo HTTP/1.1\r\nContent-Length: ${MAX_BODY + 1}\r\nExpect: 100-continue\r\n\r\n`);
+  assert.ok(res.startsWith("HTTP/1.1 413"), res); // no "100 Continue": the client never sends the body
+});
+
+test("chunked body over the limit is cut off, never fully echoed", async () => {
+  const parts = [Buffer.from("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")];
+  parts.push(Buffer.from(MAX_BODY.toString(16) + "\r\n"), Buffer.alloc(MAX_BODY, "a"), Buffer.from("\r\n1\r\nb\r\n0\r\n\r\n"));
+  const res = (await sendBuf(parts)).toString("latin1");
+  assert.ok(res.startsWith("HTTP/1.1 200")); // echo streams, so the status line went out first
+  assert.ok(!res.includes("\r\nb\r\n") && !res.endsWith("0\r\n\r\n"));
+  assert.strictEqual(res.split("HTTP/1.1 ").length - 1, 1);
+});
+
+test("one huge chunk size is refused without waiting for its data", async () => {
+  const start = Date.now();
+  const { closed } = holdOpen(`POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n${(MAX_BODY * 4).toString(16)}\r\n`);
+  const res = await closed;
+  assert.ok(Date.now() - start < 1_000, "closed right away, not after the idle timeout");
+  assert.ok(res.startsWith("HTTP/1.1 200"));
+  assert.strictEqual(res.split("HTTP/1.1 ").length - 1, 1); // no second (413) response glued on
 });

@@ -35,7 +35,7 @@ Every header in that response was put there by code in this repo.
 | **Connection limit** | past the limit, new connections get a quick `503` instead of slowing everyone down |
 | **Graceful shutdown** | on Ctrl+C or `docker stop`, it stops accepting new connections and lets requests in progress finish |
 | **Request log** | one line per request: time, method, path, status, duration |
-| **Safety** | size limits and strict parsing, with clear `400` / `404` / `413` / `505` errors |
+| **Safety** | strict parsing of the request line and headers, an 8 KB header limit and a 10 MB body limit, with clear `400` / `404` / `413` / `505` errors |
 | **Docker and CI** | a small Dockerfile; GitHub Actions type-checks and runs the tests on Linux and Windows on every push |
 
 ## Quick start
@@ -84,7 +84,7 @@ On Windows, if `openssl` isn't found, use `& "C:\Program Files\Git\usr\bin\opens
 curl.exe -k https://127.0.0.1:1235/
 ```
 
-`-k` tells curl to accept a self-signed certificate. `certs/` is in `.gitignore`, so the private key never gets committed.
+`-k` tells curl to accept a self-signed certificate. `certs/`, `*.pem` and `*.key` are in `.gitignore`, so the private key never gets committed. It has never been in the Git history either.
 
 ### Settings
 
@@ -98,6 +98,7 @@ Everything has a sensible default. You can change any of it with an environment 
 | `MAX_CONNS` | `1000` | open connections allowed per worker |
 | `HEADER_TIMEOUT_MS` | `10000` | time a client gets to send the whole header |
 | `IDLE_TIMEOUT_MS` | `30000` | close a connection after this much silence |
+| `MAX_BODY` | `10485760` (10 MB) | largest request body accepted; bigger ones get `413` |
 | `HOST` | `127.0.0.1` | `0.0.0.0` to accept connections from other machines (the Docker image does this) |
 | `LOG` | on | `0` turns off the per-request log |
 
@@ -120,6 +121,39 @@ The image is the official `node:24-alpine` plus the server file and `files/`. Th
 Any host that runs a Dockerfile can run this, for example Render, Railway or Fly.io. Point it at the repo and it builds the image. These hosts tell the app which port to use through the `PORT` variable, which the server already reads. They also handle HTTPS in front of it, so you don't need `certs/` there.
 
 ## How it works
+
+### The big picture
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        B1([Browser])
+        B2([curl])
+        B3([Chat page])
+    end
+    B1 & B2 -->|HTTP :1234| L
+    B3 -->|wss :1235| T[TLS layer]
+    T --> L
+    subgraph Primary["Primary process"]
+        L{{Shared listening socket}}
+        RELAY[Chat relay]
+    end
+    L --> W1 & W2
+    subgraph W1["Worker 1 (one per CPU core)"]
+        direction TB
+        A1[Accept, or 503 when full] --> P1[Parse request<br/>400 / 413 / 408 on bad input]
+        P1 --> R1{Route}
+        R1 -->|/| H1[hello]
+        R1 -->|/echo| E1[stream body back]
+        R1 -->|/files/*| F1[static files<br/>range, ETag, gzip]
+        R1 -->|/ws| WS1[WebSocket chat]
+    end
+    W2["Worker 2 ... N<br/>(same pipeline)"]
+    WS1 <-->|chat messages| RELAY
+    W2 <-->|chat messages| RELAY
+```
+
+Every worker runs the same code and takes connections from the same port. Each connection is handled from start to finish by one worker. The only thing the workers share is the chat, which goes through the primary process. The diagrams below zoom in on one connection.
 
 ### The layers
 
@@ -230,6 +264,14 @@ npm test
 
 ![All tests passing](docs/tests.png)
 
+49 tests cover:
+
+- **Normal use:** keep-alive, pipelining, chunked bodies, ranges, ETags, gzip, HEAD, WebSocket chat, HTTPS.
+- **Malformed requests:** broken request lines, header names with spaces or characters like `@` and `(`, a missing colon, control characters (`NUL`, bare `CR`, `DEL`) in header values, folded header lines, and bad `Content-Length` values such as `-1`, `1e3` and `12, 13`. Each one must get exactly one `400` and a closed connection, and the server must keep working afterwards.
+- **Many clients at once:** 200 connections at the same time, each sending 5 pipelined requests, while a slow client holds a half-sent header. Every answer has to come back on the right connection, in order. A second test runs 50 chunked uploads of 200 KB at once and checks each one by SHA-256.
+- **Big bodies:** a body exactly at the size limit comes back intact, both with `Content-Length` and chunked. One byte over gets `413` before any of the body is read, and with `Expect: 100-continue` the client is never told to send it. A chunked body that goes over the limit partway through is cut off, and a single huge chunk size is refused at once without waiting for its data.
+- **Attacks and edge cases:** request smuggling, huge lengths, slow headers (`408`), the connection limit (`503`), stalled uploads, graceful shutdown.
+
 The tests start their own copies of the server, with short timeouts and a small connection limit, so slow cases like the `408` and the `503` take seconds instead of minutes. The whole run takes about 5 seconds. They open raw TCP and TLS connections and check the exact bytes that come back. The shutdown test sends a real SIGTERM, which Windows can't do, so it runs on Linux (in CI). To test a server you started yourself instead, set `PORT` (and `TLS_PORT`).
 
 `npm run typecheck` runs the TypeScript compiler over everything with `strict` on. Both run in GitHub Actions on every push.
@@ -242,6 +284,25 @@ Measured on my laptop (Intel i5-12450H, 12 threads, 16 GB, Windows 11) with [aut
 |---|---|---|
 | `GET /` (small response) | ~18,000 req/s, 5 ms avg latency | ~37,000 req/s, 2.3 ms avg |
 | `GET /files/test.txt` (open, stat and read a file each time) | ~4,300 req/s | ~8,400 req/s |
+
+I ran it again on a 4-core cloud VM (Intel Xeon 2.3 GHz, Linux, Node 22) to get latency percentiles, with autocannon on the same machine. 100 connections for 15 seconds, request log off:
+
+| Test | Workers | Requests/s | p50 | p97.5 | p99 | Max |
+|---|---|---|---|---|---|---|
+| `GET /` | 1 | 26,200 | 3 ms | 5 ms | 6 ms | 144 ms |
+| `GET /` | 4 | 83,600 | 1 ms | 2 ms | 3 ms | 43 ms |
+| `POST /echo` (1 KB body) | 1 | 23,500 | 4 ms | 5 ms | 6 ms | 30 ms |
+| `POST /echo` (1 KB body) | 4 | 78,000 | 1 ms | 3 ms | 4 ms | 50 ms |
+| `GET /files/test.txt` | 1 | 7,600 | 12 ms | 16 ms | 17 ms | 79 ms |
+| `GET /files/test.txt` | 4 | 24,800 | 3 ms | 8 ms | 9 ms | 60 ms |
+
+No errors and no non-2xx responses in any run. The rare max values come from garbage collection pauses and the first requests while the JIT warms up. To repeat it:
+
+```
+LOG=0 WORKERS=1 PORT=18080 node src/server.ts
+npx autocannon -c 100 -d 15 http://127.0.0.1:18080/
+npx autocannon -c 100 -d 15 -m POST -i body1k.txt http://127.0.0.1:18080/echo
+```
 
 - **1 GB upload to `/echo`:** came back byte for byte (same SHA-256). The server's memory went up by less than 70 MB while it streamed, because the body never sits in memory all at once.
 - **Chat:** 24 browser clients spread across 12 workers, and every one of them got the message.
@@ -259,6 +320,8 @@ Measured on my laptop (Intel i5-12450H, 12 threads, 16 GB, Windows 11) with [aut
 The fix is a few lines in one function. Both headers together, or two different lengths, get a `400`. No length means no body. `Connection: close` closes after the response. The transfer coding is lowercased and split on commas, and anything other than plain `chunked` gets `501 Not Implemented`. Each bug has a test that failed before the fix and passes now.
 
 **Numbers too big for JavaScript, and a few more edge cases.** After that I threw about 40 strange raw requests at the server. `Content-Length: 99999999999999999999999` became `1e+23` in JavaScript and was echoed back as an invalid header. Now lengths are limited to 15 digits and chunk sizes to 12 hex digits. Chunked bodies with trailer lines after the last chunk failed, and now those lines are skipped. A bad chunk found after the `200` was already sent made the server glue a second `400` response onto the first, and now it just closes. I also added `Expect: 100-continue`, so curl doesn't wait a second before big uploads.
+
+**No limit on body size.** Because `/echo` streams, I thought big bodies were fine. But a client could still send an endless chunked body and keep a worker busy forever, and a route that ignores the body still had to read through all of it to reach the next request. Now there's a `MAX_BODY` limit (10 MB by default). A `Content-Length` over it gets `413` straight away. For chunked bodies, every chunk size is added up before its data is read, so one huge chunk is refused without waiting. If the response has already started, the connection is just closed instead of gluing a second response on.
 
 **Links with `?something` gave a 404.** When I built the chat page, `chat.html?name=alice` returned "Not Found". The server was looking for a file literally named `chat.html?name=alice`. The query string has to be cut off before looking up the file. I only noticed because I used my own server for something real.
 

@@ -16,6 +16,7 @@ const kTLSPort = Number(process.env.TLS_PORT) || 1235;
 const kHeaderTimeoutMs = Number(process.env.HEADER_TIMEOUT_MS) || 10_000; // whole header must arrive in time
 const kIdleTimeoutMs = Number(process.env.IDLE_TIMEOUT_MS) || 30_000; // close after this long with no traffic
 const kMaxConns = Number(process.env.MAX_CONNS) || 1000; // per worker process
+const kMaxBodyLen = Number(process.env.MAX_BODY) || 10 * 1024 * 1024; // bigger request bodies get 413
 const kWorkers = Number(process.env.WORKERS) || os.availableParallelism();
 const kLogRequests = process.env.LOG !== "0"; // one line per request; LOG=0 turns it off
 
@@ -211,6 +212,7 @@ function readerFromReq(conn: TCPConn, buf: DynBuf, req: HTTPReq): BodyReader {
   if (lens.length) {
     bodyLen = parseDec(lens[0].toString("latin1"));
     if (isNaN(bodyLen)) throw new HTTPError(400, "bad Content-Length.");
+    if (bodyLen > kMaxBodyLen) throw new HTTPError(413, "body is too large.");
   } else if (te) {
     const codings = te.toString("latin1").toLowerCase().split(",").map((c) => c.trim());
     if (codings[codings.length - 1] !== "chunked") throw new HTTPError(400, "chunked must be last.");
@@ -233,6 +235,7 @@ async function bufExpectMore(conn: TCPConn, buf: DynBuf, what: string): Promise<
 
 // decode a chunked body: "4\r\nHTTP\r\n6\r\nserver\r\n0\r\n\r\n" -> "HTTP", "server"
 async function* readChunks(conn: TCPConn, buf: DynBuf): AsyncGenerator<Buffer, void, void> {
+  let total = 0;
   for (let last = false; !last; ) {
     let idx = buf.data.subarray(0, buf.length).indexOf("\r\n");
     while (idx < 0) {
@@ -243,6 +246,8 @@ async function* readChunks(conn: TCPConn, buf: DynBuf): AsyncGenerator<Buffer, v
     const sizeStr = buf.data.subarray(0, idx).toString("latin1").split(";")[0].trim();
     if (!/^[0-9a-fA-F]{1,12}$/.test(sizeStr)) throw new HTTPError(400, "bad chunk size"); // 12 hex digits fit a safe number
     let remain = parseInt(sizeStr, 16);
+    total += remain;
+    if (total > kMaxBodyLen) throw new HTTPError(413, "body is too large."); // checked before reading the chunk
     bufPop(buf, idx + 2);
     last = remain === 0;
     while (remain > 0) {
@@ -842,7 +847,11 @@ async function serveClient(conn: TCPConn): Promise<void> {
     logRequest(msg, res.code, start);
     if (close) return;
     // read what's left of the body, so the next request starts at the right place
-    while ((await reqBody.read()).length > 0) {}
+    try {
+      while ((await reqBody.read()).length > 0) {}
+    } catch (exc) {
+      throw exc instanceof HTTPError ? new Error(exc.message) : exc; // the response is already sent: just close
+    }
   }
 }
 
